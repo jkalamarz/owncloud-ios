@@ -42,6 +42,7 @@ class DisplayHostViewController: UIPageViewController {
 			playableItems = items?.filter({ $0.isPlayable })
 			OnMainThread {
 				self.autoEnablePageScrolling()
+				self.prefetchNeighbours()
 			}
 		}
 	}
@@ -112,6 +113,8 @@ class DisplayHostViewController: UIPageViewController {
 		NotificationCenter.default.removeObserver(self, name: MediaDisplayViewController.MediaPlaybackPreviousTrackNotification, object: nil)
 
 		queryDatasourceSubscription?.terminate()
+
+		cancelAllPrefetches()
 
 		if let parentFolderQuery {
 			clientContext?.core?.stop(parentFolderQuery)
@@ -230,6 +233,10 @@ class DisplayHostViewController: UIPageViewController {
 			_navigationBarButtonItemsObservation = activeDisplayViewController?.observe(\DisplayViewController.displayBarButtonItems, options: .initial, changeHandler: { [weak self] (displayViewController, _) in
 				self?.navigationItem.rightBarButtonItems = displayViewController.displayBarButtonItems
 			})
+
+			OnMainThread { [weak self] in
+				self?.prefetchNeighbours()
+			}
 		}
 	}
 
@@ -346,6 +353,15 @@ class DisplayHostViewController: UIPageViewController {
 
 		newViewController.item = item
 
+		if let localID = item.localID {
+			liveDisplayViewControllers.add(newViewController)
+
+			// Show progress of a prefetch already running for this item, rather than starting a second download
+			if let progress = prefetchProgress[localID] {
+				newViewController.adoptDownload(progress: progress)
+			}
+		}
+
 		Log.debug("Created DisplayViewController: \(newViewController.item?.name ?? "-")")
 
 		return newViewController
@@ -397,6 +413,117 @@ class DisplayHostViewController: UIPageViewController {
 			let filteredItems = items.filter({$0.type != .collection && $0.fileID == self.initialItem.fileID})
 			return filteredItems
 		}
+	}
+
+	// MARK: - Prefetching
+	/// Number of items before/after the active item whose images are downloaded and decoded in advance
+	private let prefetchItemsBefore = 1
+	private let prefetchItemsAfter = 2
+
+	/// Running prefetch downloads, by item localID
+	private var prefetchProgress: [String : Progress] = [:]
+
+	/// Viewers created by this host (weak), used to hand prefetch downloads over to them
+	private let liveDisplayViewControllers = NSHashTable<DisplayViewController>.weakObjects()
+
+	private func displayViewControllers(for localID: String) -> [DisplayViewController] {
+		return liveDisplayViewControllers.allObjects.filter { $0.item?.localID == localID }
+	}
+
+	private func isPrefetchable(_ item: OCItem) -> Bool {
+		guard item.type == .file, let mimeType = item.mimeType?.lowercased() else { return false }
+		// Same set of types ImageDisplayViewController handles
+		return mimeType.hasPrefix("image/") && !mimeType.hasPrefix("image/gif") && !mimeType.hasPrefix("image/svg")
+	}
+
+	private func prefetchNeighbours() {
+		guard let core = clientContext?.core, let items, items.count > 1,
+		      let activeLocalID = activeDisplayViewController?.item?.localID,
+		      let activeIndex = items.firstIndex(where: { $0.localID == activeLocalID }) else {
+			return
+		}
+
+		let window = max(0, activeIndex - prefetchItemsBefore) ... min(items.count - 1, activeIndex + prefetchItemsAfter)
+		let windowItems = window.map { items[$0] }.filter { isPrefetchable($0) }
+		let windowLocalIDs = Set(windowItems.compactMap { $0.localID })
+
+		// Cancel prefetches that are no longer near the active item
+		for (localID, progress) in prefetchProgress where !windowLocalIDs.contains(localID) {
+			Log.debug("Prefetch: cancelling download of \(localID)")
+			progress.cancel()
+			prefetchProgress[localID] = nil
+		}
+
+		let viewSize = view.bounds.size
+
+		for item in windowItems {
+			guard let localID = item.localID, prefetchProgress[localID] == nil else { continue }
+
+			let viewers = displayViewControllers(for: localID)
+
+			// Already local => only decode
+			if let fileURL = core.localCopy(of: item) {
+				ImageDisplayViewController.predecode(item: item, fileURL: fileURL, viewSize: viewSize)
+				continue
+			}
+
+			// Skip if a viewer already has the content or downloads it itself
+			if item.syncActivity.contains(.downloading) || viewers.contains(where: { $0.hasContentURL || $0.isRunningOwnDownload }) {
+				continue
+			}
+
+			Log.debug("Prefetch: downloading \(item.name ?? "-")")
+
+			// Tracks this particular download, so a late result handler can't remove a newer prefetch of the same item - and a result delivered synchronously isn't registered as running
+			var startedProgress: Progress?
+			var hasEnded = false
+
+			let progress = core.downloadItem(item, options: [
+				.returnImmediatelyIfOfflineOrUnavailable : true,
+				.addTemporaryClaimForPurpose : OCCoreClaimPurpose.view.rawValue
+			], resultHandler: { [weak self] (error, core, latestItem, file) in
+				OnMainThread {
+					hasEnded = true
+
+					guard let self else { return }
+
+					if let startedProgress, self.prefetchProgress[localID] === startedProgress {
+						self.prefetchProgress[localID] = nil
+					}
+
+					if let claim = file?.claim {
+						// Keep the file around while the viewer is open
+						core.remove(claim, on: latestItem ?? item, afterDeallocationOf: [self])
+					}
+
+					if error == nil, let fileURL = file?.url ?? core.localCopy(of: latestItem ?? item) {
+						ImageDisplayViewController.predecode(item: latestItem ?? item, fileURL: fileURL, viewSize: self.view.bounds.size)
+					} else if let error {
+						Log.debug("Prefetch: download of \(item.name ?? "-") ended with \(error)")
+					}
+
+					for viewer in self.displayViewControllers(for: localID) {
+						viewer.adoptedDownloadFinished(error: error, latestItem: latestItem)
+					}
+				}
+			})
+
+			if let progress, !hasEnded {
+				startedProgress = progress
+				prefetchProgress[localID] = progress
+
+				for viewer in viewers {
+					viewer.adoptDownload(progress: progress)
+				}
+			}
+		}
+	}
+
+	private func cancelAllPrefetches() {
+		for progress in prefetchProgress.values {
+			progress.cancel()
+		}
+		prefetchProgress.removeAll()
 	}
 
 	// MARK: - Manual navigation

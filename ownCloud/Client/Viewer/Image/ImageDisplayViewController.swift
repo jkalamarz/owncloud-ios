@@ -53,29 +53,82 @@ class ImageDisplayViewController : DisplayViewController {
 		scrollView?.updateScaleForRotation(size: self.view!.bounds.size)
 	}
 
+	// MARK: - Decoding & decoded image cache
+	private static let decodedImageCache: NSCache<NSString, UIImage> = {
+		let cache = NSCache<NSString, UIImage>()
+		cache.countLimit = 5
+		cache.totalCostLimit = 150 * 1024 * 1024 // 150 MB of decoded pixel data
+		return cache
+	}()
+
+	private static let predecodeQueue: DispatchQueue = DispatchQueue(label: "com.owncloud.image-predecode", qos: .utility)
+
+	static func maxPixelSize(for size: CGSize) -> Int {
+		return Int(max(size.width, size.height) * UIScreen.main.scale)
+	}
+
+	private static func cacheKey(for item: OCItem, maxPixelSize: Int) -> NSString? {
+		guard let localID = item.localID else { return nil }
+		return "\(localID)|\(item.eTag ?? "")|\(maxPixelSize)" as NSString
+	}
+
+	static func cachedImage(for item: OCItem, maxPixelSize: Int) -> UIImage? {
+		guard let key = cacheKey(for: item, maxPixelSize: maxPixelSize) else { return nil }
+		return decodedImageCache.object(forKey: key)
+	}
+
+	private static func storeInCache(_ image: CGImage, for item: OCItem, maxPixelSize: Int) {
+		guard let key = cacheKey(for: item, maxPixelSize: maxPixelSize) else { return }
+		decodedImageCache.setObject(UIImage(cgImage: image), forKey: key, cost: image.bytesPerRow * image.height)
+	}
+
+	/// Decodes the image at `url`, downsampled so its longest side is at most `maxPixelSize` pixels. Synchronous - call on a background queue.
+	static func downsample(url: URL, maxPixelSize: Int) -> CGImage? {
+		let imageSourceOptions = [kCGImageSourceShouldCache: true] as CFDictionary
+
+		guard let imageSource = CGImageSourceCreateWithURL(url as CFURL, imageSourceOptions) else {
+			return nil
+		}
+
+		let downsampleOptions = [kCGImageSourceCreateThumbnailFromImageAlways: true,
+					 kCGImageSourceShouldCacheImmediately: true,
+					 kCGImageSourceCreateThumbnailWithTransform: true,
+					 kCGImageSourceThumbnailMaxPixelSize: maxPixelSize] as [CFString : Any] as CFDictionary
+
+		return CGImageSourceCreateThumbnailAtIndex(imageSource, 0, downsampleOptions)
+	}
+
+	/// Decodes the local copy of `item` in the background and keeps the result in the cache, so that a viewer for it can display it right away
+	static func predecode(item: OCItem, fileURL: URL, viewSize: CGSize) {
+		let maxPixelSize = maxPixelSize(for: viewSize)
+
+		guard maxPixelSize > 0, cachedImage(for: item, maxPixelSize: maxPixelSize) == nil else {
+			return
+		}
+
+		predecodeQueue.async {
+			guard cachedImage(for: item, maxPixelSize: maxPixelSize) == nil else { return }
+
+			if let image = downsample(url: fileURL, maxPixelSize: maxPixelSize) {
+				storeInCache(image, for: item, maxPixelSize: maxPixelSize)
+			}
+		}
+	}
+
 	func downSampleImage(completion:@escaping (_ downsampledImage:CGImage?) -> Void) {
 		if let source = itemDirectURL {
-			let size: CGSize = self.view.bounds.size
-			let scale: CGFloat = UIScreen.main.scale
-			let imageSourceOptions = [kCGImageSourceShouldCache: true] as CFDictionary
+			let maxPixelSize = ImageDisplayViewController.maxPixelSize(for: self.view.bounds.size)
+			let item = self.item
 
-			if let imageSource = CGImageSourceCreateWithURL(source as CFURL, imageSourceOptions) {
-				let maxDimensionInPixels = max(size.width, size.height) * scale
-				let downsampleOptions =  [kCGImageSourceCreateThumbnailFromImageAlways: true,
-										  kCGImageSourceShouldCacheImmediately: true,
-										  kCGImageSourceCreateThumbnailWithTransform: true,
-								   kCGImageSourceThumbnailMaxPixelSize: maxDimensionInPixels] as [CFString : Any] as CFDictionary
-				serialQueue.async {
+			serialQueue.async {
+				let downsampledImage = ImageDisplayViewController.downsample(url: source, maxPixelSize: maxPixelSize)
 
-					if let downsampledImage = CGImageSourceCreateThumbnailAtIndex(imageSource, 0, downsampleOptions) {
-						OnMainThread {
-							completion(downsampledImage)
-						}
-					} else {
-						OnMainThread {
-							completion(nil)
-						}
-					}
+				if let downsampledImage, let item {
+					ImageDisplayViewController.storeInCache(downsampledImage, for: item, maxPixelSize: maxPixelSize)
+				}
+
+				OnMainThread {
+					completion(downsampledImage)
 				}
 			}
 		}
@@ -85,50 +138,20 @@ class ImageDisplayViewController : DisplayViewController {
 
 	override func renderItem(completion: @escaping (Bool) -> Void) {
 		if itemDirectURL != nil {
+			if let item, let cachedImage = ImageDisplayViewController.cachedImage(for: item, maxPixelSize: ImageDisplayViewController.maxPixelSize(for: self.view.bounds.size)) {
+				// Pre-decoded image available => show it right away
+				display(image: cachedImage)
+				completion(true)
+				return
+			}
+
 			activityIndicatorView.startAnimating()
 
 			downSampleImage {(downsampledImage) in
 				self.activityIndicatorView.stopAnimating()
 
-				if downsampledImage != nil {
-					let image = UIImage(cgImage: downsampledImage!)
-
-					if self.scrollView == nil {
-						self.scrollView = ImageScrollView(frame: .zero)
-						self.scrollView?.translatesAutoresizingMaskIntoConstraints = false
-
-						self.view.addSubview(self.scrollView!)
-						NSLayoutConstraint.activate([
-							self.scrollView!.leftAnchor.constraint(equalTo: self.view.leftAnchor),
-							self.scrollView!.rightAnchor.constraint(equalTo: self.view.rightAnchor),
-							self.scrollView!.bottomAnchor.constraint(equalTo: self.view.bottomAnchor),
-							self.scrollView!.topAnchor.constraint(equalTo: self.view.topAnchor)
-							])
-
-						self.scrollView?.addSubview(self.activityIndicatorView)
-						NSLayoutConstraint.activate([
-							self.activityIndicatorView.centerYAnchor.constraint(equalTo: self.scrollView!.centerYAnchor),
-							self.activityIndicatorView.centerXAnchor.constraint(equalTo: self.scrollView!.centerXAnchor),
-							self.activityIndicatorView.heightAnchor.constraint(equalToConstant: self.activityIndicatorHeight),
-							self.activityIndicatorView.widthAnchor.constraint(equalTo: self.activityIndicatorView.heightAnchor)
-							])
-
-						self.scrollView?.display(image: image, inSize: self.view.bounds.size)
-
-						self.tapToZoomGestureRecognizer = UITapGestureRecognizer(target: self, action: #selector(self.tapToZoom))
-						self.tapToZoomGestureRecognizer.numberOfTapsRequired = 2
-						self.scrollView?.addGestureRecognizer(self.tapToZoomGestureRecognizer)
-
-						self.showHideBarsTapGestureRecognizer = UITapGestureRecognizer(target: self, action: #selector(self.showHideBars))
-						self.scrollView?.addGestureRecognizer(self.showHideBarsTapGestureRecognizer)
-
-						self.tapToZoomGestureRecognizer.delegate = self
-						self.showHideBarsTapGestureRecognizer.delegate = self
-						self.supportsFullScreenMode = true
-					} else {
-						self.scrollView?.display(image: image, inSize: self.view.bounds.size)
-					}
-
+				if let downsampledImage {
+					self.display(image: UIImage(cgImage: downsampledImage))
 					completion(true)
 				} else {
 					completion(false)
@@ -140,6 +163,44 @@ class ImageDisplayViewController : DisplayViewController {
 			self.parent?.present(alert, animated: true) {
 				self.parent?.dismiss(animated: true)
 			}
+		}
+	}
+
+	private func display(image: UIImage) {
+		if self.scrollView == nil {
+			self.scrollView = ImageScrollView(frame: .zero)
+			self.scrollView?.translatesAutoresizingMaskIntoConstraints = false
+
+			self.view.addSubview(self.scrollView!)
+			NSLayoutConstraint.activate([
+				self.scrollView!.leftAnchor.constraint(equalTo: self.view.leftAnchor),
+				self.scrollView!.rightAnchor.constraint(equalTo: self.view.rightAnchor),
+				self.scrollView!.bottomAnchor.constraint(equalTo: self.view.bottomAnchor),
+				self.scrollView!.topAnchor.constraint(equalTo: self.view.topAnchor)
+				])
+
+			self.scrollView?.addSubview(self.activityIndicatorView)
+			NSLayoutConstraint.activate([
+				self.activityIndicatorView.centerYAnchor.constraint(equalTo: self.scrollView!.centerYAnchor),
+				self.activityIndicatorView.centerXAnchor.constraint(equalTo: self.scrollView!.centerXAnchor),
+				self.activityIndicatorView.heightAnchor.constraint(equalToConstant: self.activityIndicatorHeight),
+				self.activityIndicatorView.widthAnchor.constraint(equalTo: self.activityIndicatorView.heightAnchor)
+				])
+
+			self.scrollView?.display(image: image, inSize: self.view.bounds.size)
+
+			self.tapToZoomGestureRecognizer = UITapGestureRecognizer(target: self, action: #selector(self.tapToZoom))
+			self.tapToZoomGestureRecognizer.numberOfTapsRequired = 2
+			self.scrollView?.addGestureRecognizer(self.tapToZoomGestureRecognizer)
+
+			self.showHideBarsTapGestureRecognizer = UITapGestureRecognizer(target: self, action: #selector(self.showHideBars))
+			self.scrollView?.addGestureRecognizer(self.showHideBarsTapGestureRecognizer)
+
+			self.tapToZoomGestureRecognizer.delegate = self
+			self.showHideBarsTapGestureRecognizer.delegate = self
+			self.supportsFullScreenMode = true
+		} else {
+			self.scrollView?.display(image: image, inSize: self.view.bounds.size)
 		}
 	}
 
