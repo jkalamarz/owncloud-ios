@@ -68,7 +68,8 @@ class DisplayViewController: UIViewController, Themeable, OCQueryDelegate {
 	private var connectionStatus: OCCoreConnectionStatus? {
 		didSet {
 			if let status = connectionStatus {
-				if let newState = stateByConnectionStatus {
+				if let newState = stateByConnectionStatus,
+				   !(isShowingAdoptedDownload && newState == .online) { // Keep showing the progress of an adopted (prefetch) download
 					state = newState
 				}
 
@@ -339,6 +340,7 @@ class DisplayViewController: UIViewController, Themeable, OCQueryDelegate {
 		if downloadProgress != nil {
 			downloadProgress?.cancel()
 		}
+		isShowingAdoptedDownload = false
 		self.state = .downloadCanceled
 	}
 
@@ -374,6 +376,61 @@ class DisplayViewController: UIViewController, Themeable, OCQueryDelegate {
 		if let progress = self.downloadProgress {
 			self.progressView.observedProgress = self.downloadProgress
 			self.progressSummarizer?.startTracking(progress: progress)
+		}
+	}
+
+	// MARK: - Adopted downloads (prefetching)
+	/// true while this viewer shows the progress of a download it didn't start itself (f.ex. a prefetch by DisplayHostViewController)
+	private(set) var isShowingAdoptedDownload = false
+
+	/// true while this viewer is running a download it started itself
+	var isRunningOwnDownload: Bool {
+		return (state == .downloadInProgress) && !isShowingAdoptedDownload
+	}
+
+	/// true if this viewer already has what it needs to show the item
+	var hasContentURL: Bool {
+		return itemDirectURL != nil
+	}
+
+	/// Show the progress of an already running download of the item instead of starting another one
+	func adoptDownload(progress: Progress) {
+		guard core != nil, itemDirectURL == nil, state != .downloadFinished, !isRunningOwnDownload else {
+			return
+		}
+
+		isShowingAdoptedDownload = true
+		state = .downloadInProgress
+		downloadProgress = progress
+	}
+
+	/// Called when an adopted download has ended
+	func adoptedDownloadFinished(error: Error?, latestItem: OCItem?) {
+		guard isShowingAdoptedDownload else {
+			return
+		}
+
+		isShowingAdoptedDownload = false
+
+		if error == nil {
+			state = .downloadFinished
+
+			if let latestItem {
+				item = latestItem
+			} else {
+				considerUpdate()
+			}
+		} else {
+			downloadProgress = nil
+
+			if (error as NSError?)?.isOCError(withCode: .itemNotAvailableOffline) == true {
+				state = .offline
+			} else if (error as NSError?)?.isOCError(withCode: .cancelled) == true || ((error as NSError?)?.domain == NSURLErrorDomain && (error as NSError?)?.code == NSURLErrorCancelled) {
+				// Prefetch was cancelled (f.ex. because the user moved on) => return to the regular state, so the viewer can start its own download when needed
+				state = stateByConnectionStatus ?? .initial
+			} else {
+				state = .downloadFailed
+			}
 		}
 	}
 
@@ -716,8 +773,10 @@ class DisplayViewController: UIViewController, Themeable, OCQueryDelegate {
 								// Modify item's last used timestamp
 								core.registerUsage(of: newItem, completionHandler: nil)
 							} else {
-								// Download item
-								self.downloadItem()
+								// Download item (unless an adopted download is already taking care of it)
+								if !isShowingAdoptedDownload {
+									self.downloadItem()
+								}
 								return
 							}
 						}
