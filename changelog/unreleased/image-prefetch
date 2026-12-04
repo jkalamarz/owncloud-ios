@@ -1,0 +1,6 @@
+Enhancement: Prefetch neighbouring images in the full-screen viewer
+
+When viewing images, the next two and the previous image are now downloaded
+and decoded in the background, so swiping to them shows the picture right
+away instead of waiting for a download. Prefetches that are no longer near
+the shown image, and all of them when the viewer is closed, are cancelled.
